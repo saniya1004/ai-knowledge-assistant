@@ -1,0 +1,155 @@
+# ── Namespace ─────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-ka
+  labels:
+    name: ai-ka
+
+---
+# ── Service ───────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-knowledge-assistant
+  namespace: ai-ka
+  labels:
+    app: ai-knowledge-assistant
+spec:
+  type: ClusterIP
+  selector:
+    app: ai-knowledge-assistant
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+      protocol: TCP
+
+---
+# ── ConfigMap (non-sensitive config) ─────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-ka-config
+  namespace: ai-ka
+data:
+  claude-model: "claude-sonnet-4-20250514"
+  ollama-model: "llama3.2"
+  chunk-size: "512"
+  chunk-overlap: "64"
+  top-k-retrieval: "6"
+  log-level: "INFO"
+
+---
+# ── Secret (sensitive config — in production, use Sealed Secrets or Vault) ───
+# kubectl create secret generic ai-ka-secrets \
+#   --from-literal=anthropic-api-key=sk-ant-... \
+#   --from-literal=database-url=postgresql+asyncpg://... \
+#   --from-literal=redis-url=redis://... \
+#   -n ai-ka
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-ka-secrets
+  namespace: ai-ka
+type: Opaque
+# DO NOT commit real values — this is a placeholder
+# Use: kubectl create secret or Sealed Secrets in CI/CD
+stringData:
+  anthropic-api-key: "REPLACE_WITH_REAL_KEY"
+  database-url: "REPLACE_WITH_REAL_DB_URL"
+  redis-url: "REPLACE_WITH_REAL_REDIS_URL"
+
+---
+# ── Persistent Volume Claims ──────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ai-ka-vector-store-pvc
+  namespace: ai-ka
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: standard
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ai-ka-uploads-pvc
+  namespace: ai-ka
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+  storageClassName: standard
+
+---
+# ── Service Account ───────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-ka-sa
+  namespace: ai-ka
+
+---
+# ── HorizontalPodAutoscaler ───────────────────────────────────────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ai-ka-hpa
+  namespace: ai-ka
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ai-knowledge-assistant
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+
+---
+# ── Ingress (NGINX) ───────────────────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-ka-ingress
+  namespace: ai-ka
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: ai-assistant.yourdomain.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ai-knowledge-assistant
+                port:
+                  number: 80
+  tls:
+    - hosts:
+        - ai-assistant.yourdomain.com
+      secretName: ai-ka-tls

@@ -1,0 +1,164 @@
+version: "3.9"
+
+# ── Networks ──────────────────────────────────────────────────────────────────
+networks:
+  backend:
+    driver: bridge
+
+# ── Volumes ───────────────────────────────────────────────────────────────────
+volumes:
+  postgres_data:
+  redis_data:
+  vector_store_data:
+  upload_data:
+  ollama_data:
+
+# ── Services ──────────────────────────────────────────────────────────────────
+services:
+
+  # ── AI Knowledge Assistant (main app) ────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: ai-knowledge-assistant:latest
+    container_name: ai-knowledge-assistant
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # App
+      - APP_NAME=AI Knowledge Assistant
+      - ENVIRONMENT=development
+      - DEBUG=true
+      - LOG_LEVEL=INFO
+      # LLM
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - CLAUDE_MODEL=claude-sonnet-4-20250514
+      - LLM_FALLBACK_ENABLED=true
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - OLLAMA_MODEL=llama3.2
+      # Storage
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/knowledge_db
+      - REDIS_URL=redis://redis:6379/0
+      - VECTOR_STORE_PATH=/app/data/vector_store
+      - UPLOAD_DIR=/app/data/uploads
+    volumes:
+      - vector_store_data:/app/data/vector_store
+      - upload_data:/app/data/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ── PostgreSQL ────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-ka-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=knowledge_db
+      - PGDATA=/var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d knowledge_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis (session cache) ─────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: ai-ka-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Ollama (local LLM fallback) ────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ai-ka-ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - backend
+    # Pull model on first start (takes a few minutes on first run)
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        ollama serve &
+        sleep 5
+        ollama pull llama3.2
+        wait
+
+  # ── ChromaDB (alternative vector store) ───────────────────────────────────
+  chroma:
+    image: chromadb/chroma:latest
+    container_name: ai-ka-chroma
+    restart: unless-stopped
+    ports:
+      - "8001:8000"
+    networks:
+      - backend
+    profiles:
+      - chroma  # Only start with: docker-compose --profile chroma up
+
+  # ── Prometheus (metrics scraping) ─────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ai-ka-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - backend
+    profiles:
+      - monitoring
+
+  # ── Grafana (dashboards) ───────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ai-ka-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+    networks:
+      - backend
+    depends_on:
+      - prometheus
+    profiles:
+      - monitoring

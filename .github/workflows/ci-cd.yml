@@ -1,0 +1,196 @@
+# ── AI Knowledge Assistant — GitHub Actions CI/CD ──────────────────────────
+# Triggered on push to main/develop and PRs to main.
+# Pipeline:
+#   1. Lint (ruff + mypy)
+#   2. Test (pytest with coverage)
+#   3. Build Docker image
+#   4. Push to GitHub Container Registry (GHCR)
+#   5. Deploy to Kubernetes (only on main)
+# ────────────────────────────────────────────────────────────────────────────
+
+name: CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/ai-knowledge-assistant
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ── Job 1: Lint & Type Check ──────────────────────────────────────────────
+  lint:
+    name: Lint & type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install lint dependencies
+        run: pip install ruff mypy pydantic pydantic-settings
+
+      - name: Run Ruff (linter + formatter check)
+        run: ruff check app/ tests/ --output-format=github
+
+      - name: Run Ruff format check
+        run: ruff format app/ tests/ --check
+
+      - name: Run mypy (type checking)
+        run: mypy app/ --ignore-missing-imports --strict
+        continue-on-error: true  # Non-blocking — mypy errors are warnings
+
+  # ── Job 2: Test ───────────────────────────────────────────────────────────
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests with coverage
+        run: |
+          pytest tests/unit/ \
+            --cov=app \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            --cov-fail-under=70 \
+            -v
+        env:
+          ENVIRONMENT: testing
+          ANTHROPIC_API_KEY: dummy-key-for-tests
+
+      - name: Run integration tests
+        run: |
+          pytest tests/integration/ -v
+        env:
+          ENVIRONMENT: testing
+          ANTHROPIC_API_KEY: dummy-key-for-tests
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./coverage.xml
+          fail_ci_if_error: false
+        if: always()
+
+  # ── Job 3: Build & Push Docker image ─────────────────────────────────────
+  build:
+    name: Build & push image
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+      image_digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          target: runtime
+          build-args: |
+            BUILDKIT_INLINE_CACHE=1
+
+  # ── Job 4: Deploy to Kubernetes (main branch only) ────────────────────────
+  deploy:
+    name: Deploy to Kubernetes
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        uses: azure/k8s-set-context@v3
+        with:
+          method: kubeconfig
+          kubeconfig: ${{ secrets.KUBE_CONFIG }}
+
+      - name: Deploy to Kubernetes
+        run: |
+          # Update image tag in deployment
+          kubectl set image deployment/ai-knowledge-assistant \
+            ai-knowledge-assistant=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            -n ai-ka
+
+          # Wait for rollout to complete (timeout 5 minutes)
+          kubectl rollout status deployment/ai-knowledge-assistant \
+            -n ai-ka \
+            --timeout=300s
+
+      - name: Verify deployment health
+        run: |
+          # Wait for pods to be ready
+          kubectl wait pod \
+            -l app=ai-knowledge-assistant \
+            --for=condition=Ready \
+            --timeout=120s \
+            -n ai-ka
+
+          # Quick smoke test via port-forward
+          kubectl port-forward service/ai-knowledge-assistant 8080:80 -n ai-ka &
+          sleep 5
+          curl -f http://localhost:8080/api/v1/health/live
+          echo "Deployment verified ✓"
+
+      - name: Notify on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '❌ Deployment to production failed. Check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).'
+            })

@@ -1,0 +1,139 @@
+# ── Kubernetes Deployment ────────────────────────────────────────────────────
+# Deploy with: kubectl apply -f k8s/
+#
+# Production deployment with:
+#   - Rolling update strategy (zero downtime)
+#   - Resource limits (prevent noisy-neighbor issues)
+#   - Liveness + readiness probes
+#   - Secret management via K8s secrets
+#   - HPA-compatible (add HorizontalPodAutoscaler separately)
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-knowledge-assistant
+  namespace: ai-ka
+  labels:
+    app: ai-knowledge-assistant
+    version: "1.0.0"
+    component: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ai-knowledge-assistant
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # Allow 1 extra pod during rollout
+      maxUnavailable: 0  # Never take a pod down before new one is ready
+  template:
+    metadata:
+      labels:
+        app: ai-knowledge-assistant
+        version: "1.0.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: ai-ka-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      containers:
+        - name: ai-knowledge-assistant
+          image: ghcr.io/YOUR_GITHUB_USERNAME/ai-knowledge-assistant:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          env:
+            - name: ENVIRONMENT
+              value: "production"
+            - name: LOG_LEVEL
+              value: "INFO"
+            - name: UVICORN_WORKERS
+              value: "4"
+            # Secrets (inject from K8s Secret — never hardcode)
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ai-ka-secrets
+                  key: anthropic-api-key
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ai-ka-secrets
+                  key: database-url
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ai-ka-secrets
+                  key: redis-url
+            # Config from ConfigMap
+            - name: CLAUDE_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: ai-ka-config
+                  key: claude-model
+            - name: VECTOR_STORE_PATH
+              value: "/app/data/vector_store"
+            - name: UPLOAD_DIR
+              value: "/app/data/uploads"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+          volumeMounts:
+            - name: vector-store
+              mountPath: /app/data/vector_store
+            - name: uploads
+              mountPath: /app/data/uploads
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health/live
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health/ready
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /api/v1/health/live
+              port: 8000
+            failureThreshold: 30
+            periodSeconds: 5
+      volumes:
+        - name: vector-store
+          persistentVolumeClaim:
+            claimName: ai-ka-vector-store-pvc
+        - name: uploads
+          persistentVolumeClaim:
+            claimName: ai-ka-uploads-pvc
+      terminationGracePeriodSeconds: 60
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - ai-knowledge-assistant
+                topologyKey: kubernetes.io/hostname
